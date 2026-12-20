@@ -142,24 +142,37 @@ def _pick_player(cfg) -> Optional[dict]:
 #  MENU ACTIONS
 # ════════════════════════════════════════════════════════════════
 
+def _save_cfg(cfg) -> bool:
+    try:
+        core.save_config(cfg)
+        return True
+    except OSError as e:
+        print(f"  [✗] Failed to save config: {e}")
+        return False
+
+
 def add_player(cfg):
     print("\n" + "─" * 62)
-    print("  API Key  : https://steamcommunity.com/dev/apikey")
-    print("  Auth code: https://help.steampowered.com/en/wizard/")
-    print("             HelpWithGameIssue/?appid=730&issueid=128")
-    print("  SteamID  : https://steamid.io/")
+    print(f"  API Key  : {core.STEAM_API_KEY_URL}")
+    print(f"  Auth code: {core.STEAM_AUTH_HELP_URL}")
+    print(f"  SteamID  : {core.STEAM_ID_URL}")
     print("─" * 62)
     name = ask("\n  Nickname")
     sid  = ask("  SteamID64")
     if not core.valid_steam_id(sid): print("  [!] Invalid SteamID64."); return
+    if core.find_player_index(cfg, sid) is not None:
+        print("  [!] A player with this SteamID64 already exists."); return
     key  = ask("  Steam API Key")
     if not key: print("  [!] Required."); return
     auth = ask("  Auth code")
     if not auth: print("  [!] Required."); return
     code = ask("  Starting share code")
     if not core.valid_share_code(code): print("  [!] Invalid."); return
-    cfg.setdefault("players", []).append(core.new_player(name, sid, key, auth, code))
-    core.save_config(cfg)
+    players = cfg.setdefault("players", [])
+    players.append(core.new_player(name, sid, key, auth, code))
+    if not _save_cfg(cfg):
+        players.pop()
+        return
     print(f"  [✓] {name or sid} added.")
 
 
@@ -177,6 +190,8 @@ def list_players(cfg):
 def edit_player(cfg):
     p = _pick_player(cfg)
     if not p: return
+    idx = cfg["players"].index(p)
+    backup = dict(p)
     print(f"\n  {p['name']} (Enter = keep current)")
     for f, label, check in [
         ("name",            "Nickname",   None),
@@ -185,11 +200,20 @@ def edit_player(cfg):
         ("auth_code",       "Auth code",  None),
         ("last_known_code", "Share code", core.valid_share_code),
     ]:
-        val = ask(f"  {label}", p.get(f, ""))
-        if val and val != p.get(f, ""):
-            if check and not check(val): print("    [!] Invalid, kept old value.")
-            else: p[f] = val
-    core.save_config(cfg)
+        cur = p.get(f, "")
+        hint = core.mask_secret(cur) if f in ("api_key", "auth_code") else cur
+        raw = ask(f"  {label}", hint)
+        val = cur if raw == hint else raw
+        if val and val != cur:
+            if check and not check(val):
+                print("    [!] Invalid, kept old value.")
+            elif f == "steam_id" and core.find_player_index(cfg, val, exclude=idx) is not None:
+                print("    [!] Duplicate SteamID64, kept old value.")
+            else:
+                p[f] = val
+    if not _save_cfg(cfg):
+        p.clear(); p.update(backup)
+        return
     print("  [✓] Updated.")
 
 
@@ -197,8 +221,11 @@ def remove_player(cfg):
     p = _pick_player(cfg)
     if not p: return
     if ask(f"  Remove {p['name']}? y/n", "n").lower().startswith("y"):
-        cfg["players"].remove(p)
-        core.save_config(cfg)
+        idx = cfg["players"].index(p)
+        cfg["players"].pop(idx)
+        if not _save_cfg(cfg):
+            cfg["players"].insert(idx, p)
+            return
         print(f"  [✓] {p['name']} removed.")
 
 
@@ -213,16 +240,23 @@ def reset_player_code(cfg):
     if c == "1":
         o = p.get("oldest_share_code", "")
         if o:
-            p["last_known_code"] = o; core.save_config(cfg)
+            prev = p.get("last_known_code")
+            p["last_known_code"] = o
+            if not _save_cfg(cfg):
+                p["last_known_code"] = prev
+                return
             print(f"  [✓] → {o}")
         else:
             print("  [!] No initial code.")
     elif c == "2":
         code = ask("  New share code")
         if core.valid_share_code(code):
+            prev = (p.get("last_known_code"), p.get("oldest_share_code"))
             p["last_known_code"] = code
             p["oldest_share_code"] = code
-            core.save_config(cfg)
+            if not _save_cfg(cfg):
+                p["last_known_code"], p["oldest_share_code"] = prev
+                return
             print(f"  [✓] → {code}")
         else:
             print("  [!] Invalid.")

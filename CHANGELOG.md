@@ -1,64 +1,119 @@
+<!-- changelog: en -->
 # Changelog
 
 All notable changes to this project are documented here.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [3.4.0] - 2026-09-26
-
-Each item: **plain words** — *technical detail*.
+## [v3.4.1] - 2026-12-20 — Reliability, security and validation fixes
 
 ### Added
-- **Rush mode (3v3) support: Rush demos are downloaded like any other, and every match now shows its mode and map.** — *`cs2_demo_core.parse_match_list` decodes the boiler-writter protobuf (`CMsgGCCStrike15_v2_MatchList`); mode derived from the reserved player count (10 = 5v5, 4 = Wingman, 6 = Rush); raw `game_type` logged for Rush/unknown.*
-- **Your latest matches are also fetched directly from Valve, even if the share code chain misses them.** — *`recent_gc_tasks` (boiler-writter without arguments); setting `fetch_recent_gc_matches` (default true).*
-- **A Cancel button (GUI) and Ctrl+C (CLI) stop a scan cleanly without losing progress.** — *`threading.Event` checked per API call, GC call and download chunk; cursors saved in `finally`.*
-- **"Test GC Connection" lists your recent matches with their mode.** — *`boiler_test`.*
-- **Advanced settings can be changed in `config.json`.** — *`settings` block, defaults in `DEFAULT_SETTINGS`.*
-- **Automatic tests.** — *`tests/test_core.py` (unittest, 33 tests, fixture `tests/fixtures/gc_recent_matches.bin`).*
+
+**Plain** :
+- **Expanded automated checks**: added unit tests covering input validation, network fallbacks, safe reinstalls and cancellation behavior.
+
+**Technical** :
+- `cs2_demo_core.py`: added shared help URL constants (`STEAM_API_KEY_URL`, `STEAM_AUTH_HELP_URL`, `STEAM_ID_URL`), `BOILER_RETRY_DELAY`, `find_player_index()` and `mask_secret()`.
+- `tests/test_core.py`: added 12 unit tests (45 total) for share-code bounds, strict SteamID64 parsing, protobuf wire types 1/5 truncation, settings validation, `urllib` `Content-Encoding`, staging reinstall, POSIX `pkill` escaping, cancellable GC retry and `gone` accounting.
 
 ### Fixed
-- **The CLI no longer pretends to download demos it skipped (and no longer loses them for good).** — *CLI `run_scan` registered queued matches as present before downloading, so `_dl_one` skipped them and the cursor moved past them.*
-- **A damaged `config.json` is reported instead of being replaced by an empty one.** — *`load_config` raises `ConfigError`.*
-- **An unplugged demo drive no longer resets your demo folder setting.** — *GUI `_init_dl_path` no longer overwrites `download_path`; `run_scan` aborts if the folder is missing.*
-- **Interrupted downloads and truncated archives are rejected instead of saved as broken demos.** — *Content-Length check, `BZ2Decompressor.eof` check, `.dem` header check after decompression.*
-- **A demo deleted from Valve's servers no longer blocks the next scans forever.** — *HTTP 404/410 treated as permanent (cursor passes), no retries on 4xx.*
-- **Without `requests`, wrong API keys and bad share codes are recognised again.** — *urllib fallback now maps `HTTPError` 403/412 and HTTP 202.*
-- **Leftover boiler-writter processes are found reliably on recent Windows.** — *`wmic` (removed from Windows 11 24H2, and its WQL path was not escaped) replaced by `tasklist` + `Get-CimInstance`.*
-- **Editing a player during a scan can no longer be silently overwritten.** — *player/folder/action buttons disabled while busy.*
-- **`run.bat` launches the CLI again.** — *pointed to the non-existent `cs2_demo_downloader.py`.*
+
+**Plain** :
+- **Safer boiler reinstall**: a failed network check or bad file signature no longer wipes a working copy before the replacement is verified.
+- **Stuck helper cleanup on Windows**: background process checks no longer silently fail when Windows outputs legacy text encodings.
+- **Cleaner cancellation and counts**: stopping a scan interrupts retry waits immediately, and demos permanently removed by Valve are counted separately from retryable errors.
+- **Stronger input and save safeguards**: duplicate accounts are rejected, secrets stay masked when editing in the terminal, and disk save failures report cleanly instead of corrupting state.
+
+**Technical** :
+- `cs2_demo_core.py`: `reinstall_boiler` downloads and verifies into a temp staging dir before swapping `BOILER_DIR`; SHA-256 digest check is now case-insensitive.
+- `cs2_demo_core.py`: `_run` passes `errors="replace"` for Windows OEM output (Python 3.15); `kill_boiler` escapes `full_path` with `--` for `pkill -f` on POSIX.
+- `cs2_demo_core.py`: `_boiler_call` retry wait uses interruptible `_sleep(BOILER_RETRY_DELAY, cancel)`; `download_one` drops redundant per-worker `on_disk()` rglob; `run_scan` excludes `gone` (404/410) from `failed`.
+- `cs2_demo_core.py`: hardened `encode_share_code` bounds, `valid_steam_id` (`re.ASCII` + `fullmatch`), `_pb_fields` wire types 1/5 length checks, `get_settings` type/range validation, and `_expected_content_length` for `urllib`.
+- `cs2_demo_fetcher_GUI.py`: fixed `PlayerDialog` button `columnspan=4`, moved `_last_progress_update` inside `_dl_progress_lock`, guarded `_init_dl_path`/`_save` on `OSError` with rollback, added duplicate `steam_id` check and `_wait_close` worker drain on quit.
+- `cs2_demo_fetcher_CLI.py`: added duplicate `steam_id` checks, masked `api_key`/`auth_code` prompt defaults via `mask_secret`, and guarded saves with `_save_cfg`.
 
 ### Changed
-- **Matches shared by several players are asked to Valve only once (faster scans).** — *`queued` map across players in `resolve_urls`.*
-- **GUI and CLI now share one engine, so they can no longer drift apart.** — *new `cs2_demo_core.py`; the CLI now uses the GUI file naming `match730_<mid>_<oid32>_<token>.dem` (dedup still recognises the old CLI names).*
-- **The GUI stays responsive and thread-safe.** — *worker → UI updates through a queue pumped by `after()`; no console windows flash for child processes.*
-- **The Steam API key is no longer built into the request URL by hand.** — *`params=`.*
-- **README rewritten for the actual file names, Rush, cancel and settings.**
-- **Version shown in the CLI banner and GUI window title (kept from 3.3.3).** — *`cs2_demo_core.__version__`.*
 
-## [3.3.3] - 2026-08-08
+**Plain** :
+- **Consistent license link**: updated the Unlicense reference URL to HTTPS.
+
+**Technical** :
+- `LICENSE`: aligned footer link to `<https://unlicense.org>` (matching the public repository).
+
+## [v3.4.0] - 2026-09-26 — Rush mode, shared engine and reliability fixes
+
+### Added
+
+**Plain** :
+- **Rush mode support**: 3v3 Rush demos are retrieved like every other mode, with each match displaying its mode and map.
+- **Direct recent-match fallback**: recent matches of the locally logged-in Steam account are also fetched from Valve even when missing from the share code chain.
+- **Clean scan cancellation**: a Cancel button in the desktop app and Ctrl+C in the terminal stop scans without losing saved progress.
+- **Advanced settings and connection check**: settings can be tuned in the config file, and the GC test lists recent matches with their mode.
+
+**Technical** :
+- `cs2_demo_core.py`: `parse_match_list` decodes `CMsgGCCStrike15_v2_MatchList` protobuf (mode from reserved player count 10/4/6; raw `game_type` logged for Rush/unknown).
+- `cs2_demo_core.py`: `recent_gc_tasks` (setting `fetch_recent_gc_matches`), `boiler_test`, `DEFAULT_SETTINGS`, and `threading.Event` cancellation across API, GC and downloads.
+- `tests/test_core.py`: initial unittest suite (33 tests) with fixture `tests/fixtures/gc_recent_matches.bin`.
 
 ### Fixed
-- **Cursor could skip a failed match forever.** The per-player share-code cursor
-  used to advance to the newest *successfully downloaded* demo, jumping clean
-  over any match that failed earlier in the same chain (e.g. a Valve CDN 502).
-  Those matches were silently lost — the "retry next run" message never
-  actually retried them. The cursor now advances only through an unbroken run
-  of successes and stops at the first failure, so failed matches are
-  re-attempted on the next scan. Applied to both the CLI and GUI.
-- Replaced the unreliable ~6T "proximity" heuristic used to detect duplicate
-  demos with an exact match on match ID / reservation ID (both 64-bit and
-  32-bit forms) — the old distance threshold could misclassify genuinely
-  distinct matches as duplicates.
+
+**Plain** :
+- **Terminal downloads and broken launches**: fixed the terminal edition skipping every queued demo and corrected the Windows launch script.
+- **Protected config and demo folder**: damaged config files are reported instead of wiped, and unplugged demo drives keep their saved folder path.
+- **Reliable transfers and expired demos**: truncated or incomplete archives are rejected, deleted demos no longer block scans, and missing HTTP helpers still recognize auth errors.
+- **Process cleanup and UI safety**: leftover helper processes are found reliably on modern Windows, and editing controls stay locked while a scan runs.
+
+**Technical** :
+- `cs2_demo_fetcher_CLI.py`: stopped pre-registering queued matches before download; fixed `run.bat` target script.
+- `cs2_demo_core.py`: `load_config` raises `ConfigError`; `run_scan` aborts on missing folder; `Content-Length`, `BZ2Decompressor.eof` and `.dem` header checks.
+- `cs2_demo_core.py`: HTTP 404/410 treated as permanent; `urllib` fallback maps 403/412 and 202; replaced `wmic` with `tasklist` + `Get-CimInstance`.
+- `cs2_demo_fetcher_GUI.py`: disabled player/folder/action controls while busy; kept `download_path` when drive is missing.
+
+### Changed
+
+**Plain** :
+- **Unified engine**: both the desktop app and the terminal edition now run the same backend logic and file naming.
+- **Faster multi-player scans**: matches shared across tracked players are queried from Valve only once.
+- **Responsive desktop window**: background operations no longer freeze the interface or flash console windows.
+
+**Technical** :
+- `cs2_demo_core.py`: extracted shared engine; cross-player `queued` map in `resolve_urls`; unified `match730_<mid>_<oid32>_<token>.dem` naming; Steam API key sent via `params=`.
+- `cs2_demo_fetcher_GUI.py`: worker-to-UI queue pumped via `after()`; `CREATE_NO_WINDOW` on child processes.
+- `README.md`: rewritten for current filenames, Rush, cancellation and `settings`; version read from `cs2_demo_core.__version__`.
+
+## [v3.3.3] - 2026-08-08 — Cursor safety, exact deduplication and hardening
+
+### Fixed
+
+**Plain** :
+- **No more permanently skipped matches**: the share code cursor stops at the first failure so failed matches are retried on the next scan.
+- **Exact duplicate detection**: replaced an approximate ID distance heuristic with exact match and reservation ID matching.
+
+**Technical** :
+- `advance_cursor` / scan cursor logic: advances only through an unbroken prefix of completed matches (CLI and GUI).
+- Deduplication: exact 64-bit and 32-bit match ID / reservation ID matching replacing the ~6T proximity heuristic.
 
 ### Security
-- Verify the `boiler-writter` binary's SHA-256 before use.
-- Drop the insecure `mktemp`-style temp file creation.
-- Mask secret fields (API key, auth code) in the GUI.
-- More precise process termination when stopping `boiler-writter`.
-- Added `.gitignore` to keep local config/secrets out of the repository.
+
+**Plain** :
+- **Safer binary and secret handling**: downloaded helper binaries are checked for integrity, temporary files are created safely, and secret fields are masked in the desktop form.
+
+**Technical** :
+- Verified `boiler-writter` SHA-256 before use, dropped `mktemp`-style temp creation, masked API key/auth code fields in GUI, tightened process termination and added `.gitignore`.
 
 ### Changed
-- Extraction is now verified before the tool reports "done".
 
-## [CS2-demo-fetcher] - 2026-04-02
+**Plain** :
+- **Verified extraction**: archives are validated before being reported as finished.
 
-Initial public release.
+**Technical** :
+- Extraction completion check runs before reporting download success.
+
+## [v1.0.0] - 2026-04-02 — Initial public release
+
+### Added
+
+**Plain** :
+- **Initial release**: first public version of CS2 Demo Fetcher for retrieving personal CS2 matchmaking demos.
+
+**Technical** :
+- Tag `CS2-demo-fetcher`: initial public release.

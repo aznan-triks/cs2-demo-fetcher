@@ -32,7 +32,7 @@ PAL = {
     "dim": "#6a6a6a",
 }
 
-AUTH_HELP_URL = "https://help.steampowered.com/en/wizard/HelpWithGameIssue/?appid=730&issueid=128"
+AUTH_HELP_URL = core.STEAM_AUTH_HELP_URL
 
 
 def _apply_theme(root):
@@ -88,7 +88,7 @@ class PlayerDialog(tk.Toplevel):
         ("last_known_code", "Share Code (start):"),
     ]
     LINKS = {
-        "api_key":         ("Get yours here", "https://steamcommunity.com/dev/apikey"),
+        "api_key":         ("Get yours here", core.STEAM_API_KEY_URL),
         "auth_code":       ("Get yours here", AUTH_HELP_URL),
         "last_known_code": ("Same page as Auth Code", AUTH_HELP_URL),
     }
@@ -132,7 +132,7 @@ class PlayerDialog(tk.Toplevel):
                 lnk.grid(row=i, column=2, sticky="w", padx=(0, 10))
 
         _dialog_buttons(self, self._ok, self.destroy).grid(
-            row=len(self.FIELDS), column=0, columnspan=3, pady=10)
+            row=len(self.FIELDS), column=0, columnspan=4, pady=10)
 
         self.entries["name"].focus_set()
         self.bind("<Return>", lambda _e: self._ok())
@@ -209,7 +209,10 @@ class App(tk.Tk):
         self.cfg = cfg
         self.config_path = config_path
         self._busy = False
+        self._closing = False
         self._cancel = None
+        self._worker_thread = None
+        self._startup_warn = None
         self._ui_queue = queue.Queue()      # worker threads → main thread
         self._last_progress_update = 0.0
         self._dl_progress = {}
@@ -220,6 +223,8 @@ class App(tk.Tk):
         self._set_busy(False)
         self._log("[✓]  Self-test OK")
         self._log(f"[📁]  Folder: {self.dl_path}")
+        if self._startup_warn:
+            self._log(f"[⚠]  {self._startup_warn}", "warn")
         if not self.dl_path.is_dir():
             self._log(f"[⚠]  Demo folder not found: {self.dl_path} — plug the drive in "
                       f"or click 'Change…'. Your setting was kept.")
@@ -230,15 +235,25 @@ class App(tk.Tk):
         self._pump_id = self.after(self.POLL_MS, self._pump)
 
     def _save(self):
-        core.save_config(self.cfg, self.config_path)
+        try:
+            core.save_config(self.cfg, self.config_path)
+            return True
+        except OSError as e:
+            self._log(f"  [✗] Failed to save config: {e}", "fail")
+            messagebox.showerror("Save error", f"Could not save config:\n{e}", parent=self)
+            return False
 
     def _init_dl_path(self):
         cur = self.cfg.get("download_path", "")
         if cur:
             return Path(cur)       # kept even if missing (unplugged drive)
         p = Path.home() / "CS2_Demos"
-        p.mkdir(parents=True, exist_ok=True)
-        self.cfg["download_path"] = str(p); self._save()
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+            self.cfg["download_path"] = str(p)
+            core.save_config(self.cfg, self.config_path)
+        except OSError as e:
+            self._startup_warn = f"Could not create or save default folder {p}: {e}"
         return p
 
     # ── BUILD UI ─────────────────────────────────────────────
@@ -385,14 +400,13 @@ class App(tk.Tk):
                 self._dl_progress[name] = (t, t, phase)
             else:                                   # cancelled
                 self._dl_progress.pop(name, None)
+            now = time.monotonic()
+            if phase == "downloading" and (now - self._last_progress_update) < 0.1:
+                return
+            self._last_progress_update = now
             agg_dl    = sum(d for d, _, _ in self._dl_progress.values())
             agg_total = sum(t for _, t, _ in self._dl_progress.values())
             snapshot  = list(self._dl_progress.values())
-
-        now = time.monotonic()
-        if phase == "downloading" and (now - self._last_progress_update) < 0.1:
-            return
-        self._last_progress_update = now
 
         pct = agg_dl * 100 / agg_total if agg_total > 0 else 0
         count = lambda ph: sum(1 for _, _, p in snapshot if p == ph)
@@ -428,9 +442,17 @@ class App(tk.Tk):
         dlg = PlayerDialog(self, "Add Player")
         if dlg.result:
             d = dlg.result
-            self.cfg.setdefault("players", []).append(core.new_player(
+            if core.find_player_index(self.cfg, d["steam_id"]) is not None:
+                messagebox.showerror("Duplicate", "A player with this SteamID64 already exists.",
+                                     parent=self)
+                return
+            players = self.cfg.setdefault("players", [])
+            players.append(core.new_player(
                 d["name"], d["steam_id"], d["api_key"], d["auth_code"], d["last_known_code"]))
-            self._save(); self._refresh_players()
+            if not self._save():
+                players.pop()
+                return
+            self._refresh_players()
             self._log(f"  [✓] Added: {d['name'] or d['steam_id']}", "ok")
 
     def _edit_player(self):
@@ -441,12 +463,20 @@ class App(tk.Tk):
         dlg = PlayerDialog(self, "Edit Player", p)
         if dlg.result:
             d = dlg.result
+            if core.find_player_index(self.cfg, d["steam_id"], exclude=idx) is not None:
+                messagebox.showerror("Duplicate", "Another player with this SteamID64 already exists.",
+                                     parent=self)
+                return
+            backup = dict(p)
             p["name"]            = d["name"] or p["name"]
             p["steam_id"]        = d["steam_id"]
             p["api_key"]         = d["api_key"]
             p["auth_code"]       = d["auth_code"]
             p["last_known_code"] = d["last_known_code"]
-            self._save(); self._refresh_players()
+            if not self._save():
+                p.clear(); p.update(backup)
+                return
+            self._refresh_players()
             self._log(f"  [✓] Updated: {p['name']}", "ok")
 
     def _remove_player(self):
@@ -455,9 +485,12 @@ class App(tk.Tk):
         if idx is None: return
         p = self.cfg["players"][idx]
         if messagebox.askyesno("Confirm", f"Remove {p['name']}?", parent=self):
-            self.cfg["players"].pop(idx)
-            self._save(); self._refresh_players()
-            self._log(f"  [✓] Removed: {p['name']}", "ok")
+            removed = self.cfg["players"].pop(idx)
+            if not self._save():
+                self.cfg["players"].insert(idx, removed)
+                return
+            self._refresh_players()
+            self._log(f"  [✓] Removed: {removed['name']}", "ok")
 
     def _reset_code(self):
         if self._busy: return
@@ -467,9 +500,12 @@ class App(tk.Tk):
         dlg = ResetCodeDialog(self, p["name"], p.get("last_known_code", "—"),
                               p.get("oldest_share_code", "—"))
         if dlg.result:
+            backup = (p.get("last_known_code"), p.get("oldest_share_code"))
             p["last_known_code"] = dlg.result
             p["oldest_share_code"] = dlg.result
-            self._save()
+            if not self._save():
+                p["last_known_code"], p["oldest_share_code"] = backup
+                return
             self._log(f"  [✓] Share code reset for {p['name']}: {dlg.result}", "ok")
 
     # ── FOLDER ────────────────────────────────────────────────
@@ -480,10 +516,18 @@ class App(tk.Tk):
         folder = filedialog.askdirectory(initialdir=str(start),
                                          title="Select download folder", parent=self)
         if folder:
-            self.dl_path = Path(folder)
-            self.dl_path.mkdir(parents=True, exist_ok=True)
-            self.cfg["download_path"] = str(self.dl_path)
-            self._save()
+            prev_cfg = self.cfg.get("download_path", "")
+            new_path = Path(folder)
+            try:
+                new_path.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                messagebox.showerror("Folder error", f"Cannot access folder:\n{e}", parent=self)
+                return
+            self.cfg["download_path"] = str(new_path)
+            if not self._save():
+                self.cfg["download_path"] = prev_cfg
+                return
+            self.dl_path = new_path
             self.folder_var.set(str(self.dl_path))
             self._log(f"[📁]  Folder: {self.dl_path}")
 
@@ -491,12 +535,15 @@ class App(tk.Tk):
 
     def _set_busy(self, busy, cancellable=False):
         self._busy = busy
-        for b in self._locked:
-            b.configure(state="disabled" if busy else "normal")
-        self.cancel_btn.configure(state="normal" if (busy and cancellable) else "disabled")
-        if not busy:
-            self.status_var.set("Ready")
-            self.progress_var.set(0)
+        try:
+            for b in self._locked:
+                b.configure(state="disabled" if busy else "normal")
+            self.cancel_btn.configure(state="normal" if (busy and cancellable) else "disabled")
+            if not busy:
+                self.status_var.set("Ready")
+                self.progress_var.set(0)
+        except tk.TclError:
+            pass
 
     def _run_threaded(self, fn, cancellable=False):
         if self._busy:
@@ -514,7 +561,9 @@ class App(tk.Tk):
                 self._log(f"\n  [✗] Error: {type(e).__name__}: {e}", "fail")
             finally:
                 self._ui(lambda: self._set_busy(False))
-        threading.Thread(target=worker, daemon=True).start()
+        t = threading.Thread(target=worker, daemon=True)
+        self._worker_thread = t
+        t.start()
 
     def _cancel_scan(self):
         if self._cancel is not None and not self._cancel.is_set():
@@ -551,14 +600,31 @@ class App(tk.Tk):
         self._run_threaded(do)
 
     def _on_close(self):
+        if self._closing:
+            return
         if self._busy:
             if not messagebox.askyesno(
                     "Quit", "An operation is running. Quit anyway?\n"
                             "(progress already saved is kept)", parent=self):
                 return
+            self._closing = True
             if self._cancel is not None:
                 self._cancel.set()
+            try:
+                self.cancel_btn.configure(state="disabled")
+                self.status_var.set("Closing…")
+            except tk.TclError:
+                pass
+            self._wait_close(time.monotonic() + 5.0)
+            return
         self.destroy()
+
+    def _wait_close(self, deadline):
+        t = self._worker_thread
+        if t is None or not t.is_alive() or time.monotonic() >= deadline:
+            self.destroy()
+            return
+        self.after(50, self._wait_close, deadline)
 
 
 # ════════════════════════════════════════════════════════════════

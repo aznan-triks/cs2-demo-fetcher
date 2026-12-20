@@ -34,6 +34,26 @@ class ShareCodeTests(unittest.TestCase):
         for bad in ["", "CSGO-abc", "CSGO-GADqf-jjyJ8-cSP2r-smZRo-TO2x0", None, 123]:
             self.assertFalse(core.valid_share_code(bad), bad)
 
+    def test_encode_bounds_and_types(self):
+        for bad in [(-1, 1, 1), (1 << 64, 1, 1), (1, -1, 1), (1, 1 << 64, 1),
+                    (True, 1, 1), (1, 1, "7")]:
+            with self.assertRaises(ValueError, msg=str(bad)):
+                core.encode_share_code(*bad)
+
+    def test_valid_steam_id_strict(self):
+        self.assertTrue(core.valid_steam_id("76561198000000001"))
+        for bad in ["", "76561198000000001\n", "7656119800000000", "٧" * 17, None, 76561198000000001]:
+            self.assertFalse(core.valid_steam_id(bad), repr(bad))
+
+    def test_player_helpers(self):
+        cfg = {"players": [{"steam_id": "76561198000000001"}, {"steam_id": "76561198000000002"}]}
+        self.assertEqual(core.find_player_index(cfg, "76561198000000002"), 1)
+        self.assertIsNone(core.find_player_index(cfg, "76561198000000002", exclude=1))
+        self.assertIsNone(core.find_player_index(cfg, "76561198000000009"))
+        self.assertEqual(core.mask_secret(""), "")
+        self.assertEqual(core.mask_secret("abc"), "••••")
+        self.assertEqual(core.mask_secret("ABCDEF1234"), "••••1234")
+
     def test_selftest(self):
         core.selftest()
 
@@ -107,6 +127,10 @@ class GcParsingTests(unittest.TestCase):
     def test_malformed_raises(self):
         with self.assertRaises(ValueError):
             core.parse_match_list(b"\x22\xff\x01abc")
+        with self.assertRaises(ValueError):
+            core.parse_match_list(b"\x09\x01\x02")        # wire type 1 truncated (< 8 bytes)
+        with self.assertRaises(ValueError):
+            core.parse_match_list(b"\x0d\x01\x02")        # wire type 5 truncated (< 4 bytes)
 
     def test_boiler_match_uses_protobuf_then_regex_fallback(self):
         data = SAMPLE_GC.read_bytes()
@@ -187,6 +211,31 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(cfg["settings"]["boiler_delay"], 4)
             core.save_config(cfg, f)
             self.assertEqual(json.loads(f.read_text(encoding="utf-8"))["players"][0]["all_codes"], [1])
+
+    def test_get_settings_validation(self):
+        cfg = {"settings": {
+            "download_workers": "bad",
+            "boiler_delay": -5,
+            "http_timeout": 0,
+            "download_timeout": float("nan"),
+            "fetch_recent_gc_matches": "yes",
+            "steam_next_code_url": "   ",
+            "max_retries": True,
+            "api_rate_delay": 1.5,
+            "custom_flag": "keep",
+        }}
+        s = core.get_settings(cfg)
+        self.assertEqual(s["download_workers"], core.DEFAULT_SETTINGS["download_workers"])
+        self.assertEqual(s["boiler_delay"], core.DEFAULT_SETTINGS["boiler_delay"])
+        self.assertEqual(s["http_timeout"], core.DEFAULT_SETTINGS["http_timeout"])
+        self.assertEqual(s["download_timeout"], core.DEFAULT_SETTINGS["download_timeout"])
+        self.assertEqual(s["fetch_recent_gc_matches"], core.DEFAULT_SETTINGS["fetch_recent_gc_matches"])
+        self.assertEqual(s["steam_next_code_url"], core.DEFAULT_SETTINGS["steam_next_code_url"])
+        self.assertEqual(s["max_retries"], core.DEFAULT_SETTINGS["max_retries"])
+        self.assertEqual(s["api_rate_delay"], 1.5)
+        self.assertEqual(s["custom_flag"], "keep")
+        self.assertEqual(core.get_settings({"settings": []})["download_workers"],
+                         core.DEFAULT_SETTINGS["download_workers"])
 
 
 class FileTests(unittest.TestCase):
@@ -288,6 +337,109 @@ class DownloadTests(unittest.TestCase):
             with self.assertRaises(core.ScanCancelled):
                 core.http_download("u", Path(d) / "f", SETTINGS, cancel=ev)
 
+    def test_download_one_skips_redundant_on_disk_scan(self):
+        payload = bz2.compress(b"PBDEMS2\x00" + NOISE)
+
+        def fake(url, dest, settings, on_progress=None, cancel=None):
+            dest.write_bytes(payload); return True, "", False
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(core, "http_download", side_effect=fake), \
+                mock.patch.object(core, "on_disk", side_effect=AssertionError("redundant rglob")):
+            ok, reason, perm = core.download_one(self._task(), Path(d), core.SafeSet(), SETTINGS)
+            self.assertEqual((ok, reason, perm), (True, "", False))
+
+    def test_urllib_ignores_content_length_when_encoded(self):
+        class Resp:
+            headers = {"Content-Encoding": "gzip", "Content-Length": "999"}
+            def __init__(s): s._sent = False
+            def read(s, n=-1):
+                if s._sent: return b""
+                s._sent = True; return b"abc"
+            def __enter__(s): return s
+            def __exit__(s, *a): return False
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(core, "HAS_REQUESTS", False), \
+                mock.patch.object(core.urllib.request, "urlopen", return_value=Resp()):
+            dl, total = core._download_once("http://x/f", Path(d) / "f", 5, None, None)
+        self.assertEqual((dl, total), (3, 0))
+
+
+class BoilerTests(unittest.TestCase):
+    def test_reinstall_preserves_existing_on_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            bdir = Path(d) / "boiler"
+            bdir.mkdir()
+            exe = bdir / "boiler-writter.exe"
+            exe.write_bytes(b"good-binary")
+            with mock.patch.object(core, "BOILER_DIR", bdir), \
+                    mock.patch.object(core, "install_boiler", return_value=None):
+                res = core.reinstall_boiler(SETTINGS, log=lambda *_: None)
+            self.assertIsNone(res)
+            self.assertEqual(exe.read_bytes(), b"good-binary")
+
+    def test_reinstall_swaps_staging_on_success(self):
+        with tempfile.TemporaryDirectory() as d:
+            bdir = Path(d) / "boiler"
+            bdir.mkdir()
+            (bdir / "boiler-writter.exe").write_bytes(b"old")
+
+            def fake_install(settings, log=print, target_dir=None):
+                out = target_dir / "boiler-writter.exe"
+                out.write_bytes(b"new-verified")
+                return out
+            with mock.patch.object(core, "BOILER_DIR", bdir), \
+                    mock.patch.object(core, "kill_boiler"), \
+                    mock.patch.object(core, "install_boiler", side_effect=fake_install):
+                res = core.reinstall_boiler(SETTINGS, log=lambda *_: None)
+            self.assertEqual(res, bdir / "boiler-writter.exe")
+            self.assertEqual((bdir / "boiler-writter.exe").read_bytes(), b"new-verified")
+
+    def test_install_sha256_case_insensitive(self):
+        import hashlib, io, zipfile
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("boiler-writter.exe", b"bin")
+        zbytes = buf.getvalue()
+        digest = "SHA256:" + hashlib.sha256(zbytes).hexdigest().upper()
+        rel = {"tag_name": "v1", "assets": [{
+            "name": "boiler-win.zip", "browser_download_url": "http://x/b.zip", "digest": digest}]}
+
+        def fake_dl(url, dest, settings, on_progress=None, cancel=None):
+            dest.write_bytes(zbytes); return True, "", False
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(core, "_platform_info",
+                                  return_value={"kw": ["win"], "exc": [], "bin": "boiler-writter.exe", "ext": ".zip"}), \
+                mock.patch.object(core, "http_get_json", return_value=rel), \
+                mock.patch.object(core, "http_download", side_effect=fake_dl):
+            res = core.install_boiler(SETTINGS, log=lambda *_: None, target_dir=Path(d))
+            self.assertIsNotNone(res)
+            self.assertTrue(res.is_file())
+
+    def test_kill_boiler_posix_escapes_path(self):
+        import re
+        calls = []
+        target = Path("/tmp/a+b(c)/boiler-writter")
+        with mock.patch.object(core.platform, "system", return_value="Linux"), \
+                mock.patch.object(core, "_run", side_effect=lambda cmd, *a, **k: calls.append(cmd)):
+            core.kill_boiler(target)
+        self.assertEqual(calls, [["pkill", "-9", "-f", "--", re.escape(str(target.resolve()))]])
+
+    def test_boiler_call_retry_respects_cancel(self):
+        ev = threading.Event()
+
+        class FakeProc:
+            returncode = 4
+            stderr = b"Already connected"
+            stdout = b""
+
+        def fake_run(*a, **k):
+            ev.set()
+            return FakeProc()
+        with mock.patch.object(core, "kill_boiler"), \
+                mock.patch.object(core, "_run", side_effect=fake_run):
+            with self.assertRaises(core.ScanCancelled):
+                core._boiler_call(Path("b"), [1, 2, 3], SETTINGS, lambda *_: None, cancel=ev)
+
 
 class ScanTests(unittest.TestCase):
     """End-to-end run_scan with Steam API, boiler and HTTP mocked."""
@@ -300,7 +452,7 @@ class ScanTests(unittest.TestCase):
         def fake_next(player, known, settings):
             return (chain.get(known), True, 200) if known in chain else (None, True, 202)
 
-        def fake_boiler(boiler, mid, oid, token, settings, log=print, debug=False):
+        def fake_boiler(boiler, mid, oid, token, settings, log=print, debug=False, cancel=None):
             if mid == 1002:
                 return None, 4, None                                   # transient GC error
             return f"http://replay1.valve.net/730/{oid:021d}_1.dem.bz2", 0, {
@@ -330,6 +482,39 @@ class ScanTests(unittest.TestCase):
             self.assertEqual(json.loads(cfg_file.read_text(encoding="utf-8"))
                              ["players"][0]["last_known_code"], codes[1])
             self.assertTrue(any("Rush 3v3" in l for l in logs))
+
+    def test_permanent_404_counted_as_gone_not_failed(self):
+        mids = [(2000 + i, 3000 + i, 40 + i) for i in range(2)]
+        codes = [core.encode_share_code(*m) for m in mids]
+        chain = {codes[0]: codes[1]}
+
+        def fake_next(player, known, settings):
+            return (chain.get(known), True, 200) if known in chain else (None, True, 202)
+
+        def fake_boiler(boiler, mid, oid, token, settings, log=print, debug=False, cancel=None):
+            return f"http://replay1.valve.net/730/{oid:021d}_1.dem.bz2", 0, None
+
+        def fake_http(url, dest, settings, on_progress=None, cancel=None):
+            if "00003000" in url:
+                return False, "HTTP 404 Not Found", True
+            dest.write_bytes(bz2.compress(b"PBDEMS2\x00" + NOISE)); return True, "", False
+
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            cfg_file = p / "config.json"
+            cfg = core.default_config()
+            cfg["settings"].update(SETTINGS, fetch_recent_gc_matches=False)
+            cfg["players"].append(core.new_player("A", "7" * 17, "k", "a", codes[0]))
+            dl = p / "demos"; dl.mkdir()
+            logs = []
+            with mock.patch.object(core, "next_code", side_effect=fake_next), \
+                    mock.patch.object(core, "ensure_boiler", return_value=Path("b")), \
+                    mock.patch.object(core, "boiler_match", side_effect=fake_boiler), \
+                    mock.patch.object(core, "http_download", side_effect=fake_http):
+                res = core.run_scan(cfg, dl, log=logs.append, config_path=cfg_file)
+            self.assertEqual((res["downloaded"], res["gone"], res["failed"]), (1, 1, 0))
+            self.assertEqual(cfg["players"][0]["last_known_code"], codes[1])
+            self.assertTrue(any("1 expired/deleted, 0 failed" in l for l in logs))
 
     def test_missing_folder_aborts_without_touching_config(self):
         with tempfile.TemporaryDirectory() as d:

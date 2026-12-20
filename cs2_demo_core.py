@@ -10,11 +10,12 @@ Every mode Valve records is fetched (Premier/Competitive 5v5, Wingman, Rush 3v3�
 the mode is only detected for display, never used to filter.
 """
 
-__version__ = "3.4.0"
+__version__ = "3.4.1"
 
 import bz2
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -69,6 +70,13 @@ DEFAULT_SETTINGS = {
     "github_boiler_api":   "https://api.github.com/repos/akiver/boiler-writter/releases/latest",
 }
 
+# Shared help URLs (reused by GUI and CLI)
+STEAM_API_KEY_URL   = "https://steamcommunity.com/dev/apikey"
+STEAM_AUTH_HELP_URL = "https://help.steampowered.com/en/wizard/HelpWithGameIssue/?appid=730&issueid=128"
+STEAM_ID_URL        = "https://steamid.io/"
+
+BOILER_RETRY_DELAY  = 6       # seconds before retrying "Already connected"
+
 USER_AGENT = "cs2dl/5"
 CHUNK_SIZE = 1 << 16
 
@@ -92,7 +100,7 @@ PLATFORM_ASSETS = {
     ("Darwin","arm64"):   {"kw":["mac","arm64"], "exc":["win"],        "bin":"boiler-writter",    "ext":".zip"},
 }
 
-_RE_STEAMID      = re.compile(r'^\d{17}$')
+_RE_STEAMID      = re.compile(r'^[0-9]{17}$', re.ASCII)
 _RE_BIGNUM       = re.compile(r'\d{8,21}')
 _RE_DEMO_URL     = re.compile(r'https?://[^\x00-\x1f\x7f\s]{15,}\.dem(?:\.bz2)?')
 _RE_FALLBACK_URL = re.compile(r'https?://[^\x00-\x1f\x7f\s]{15,}')
@@ -178,6 +186,10 @@ def decode_share_code(code: str) -> Tuple[int, int, int]:
 
 def encode_share_code(mid: int, oid: int, token: int) -> str:
     """Inverse of decode_share_code (token = tv_port & 0xFFFF)."""
+    if any(isinstance(x, bool) or not isinstance(x, int) for x in (mid, oid, token)):
+        raise ValueError("Share code fields must be integers")
+    if not (0 <= mid < (1 << 64)) or not (0 <= oid < (1 << 64)):
+        raise ValueError("matchId and outcomeId must fit in unsigned 64-bit integers")
     raw = (mid.to_bytes(8, "little") + oid.to_bytes(8, "little")
            + (token & 0xFFFF).to_bytes(2, "little"))
     val = int.from_bytes(raw, "big")
@@ -195,7 +207,7 @@ def valid_share_code(code) -> bool:
 
 
 def valid_steam_id(sid) -> bool:
-    return bool(_RE_STEAMID.match(sid or ""))
+    return isinstance(sid, str) and bool(_RE_STEAMID.fullmatch(sid))
 
 
 def csdm_name(mid, oid, token):
@@ -238,8 +250,10 @@ def _pb_fields(b):
         if w == 0:
             v, i = _pb_varint(b, i)
         elif w == 1:
+            if i + 8 > len(b): raise ValueError("truncated 64-bit field")
             v = b[i:i + 8]; i += 8
         elif w == 5:
+            if i + 4 > len(b): raise ValueError("truncated 32-bit field")
             v = b[i:i + 4]; i += 4
         elif w == 2:
             n, i = _pb_varint(b, i)
@@ -439,10 +453,61 @@ def save_config(cfg, path: Path = None):
         Path(tmp).unlink(missing_ok=True); raise
 
 
+_SETTINGS_RULES = {
+    "download_workers":        (int, 1),
+    "boiler_delay":            ((int, float), 0),
+    "api_rate_delay":          ((int, float), 0),
+    "max_retries":             (int, 1),
+    "retry_backoff":           ((int, float), 0),
+    "http_timeout":            ((int, float), 1),
+    "download_timeout":        ((int, float), 1),
+    "boiler_timeout":          ((int, float), 1),
+    "api_max_failures":        (int, 1),
+    "fetch_recent_gc_matches": (bool, None),
+    "steam_next_code_url":     (str, None),
+    "github_boiler_api":       (str, None),
+}
+
+
 def get_settings(cfg) -> dict:
     s = dict(DEFAULT_SETTINGS)
-    s.update((cfg or {}).get("settings") or {})
+    raw = cfg.get("settings") if isinstance(cfg, dict) else None
+    if not isinstance(raw, dict):
+        return s
+    for k, v in raw.items():
+        rule = _SETTINGS_RULES.get(k)
+        if rule is None:
+            s[k] = v
+            continue
+        expected, minimum = rule
+        if expected is bool:
+            if isinstance(v, bool):
+                s[k] = v
+        elif expected is str:
+            if isinstance(v, str) and v.strip():
+                s[k] = v.strip()
+        elif isinstance(v, expected) and not isinstance(v, bool):
+            if isinstance(v, float) and not math.isfinite(v):
+                continue
+            if minimum is None or v >= minimum:
+                s[k] = v
     return s
+
+
+def find_player_index(cfg, steam_id: str, exclude: Optional[int] = None) -> Optional[int]:
+    """Return index of an existing player matching steam_id (ignoring exclude), or None."""
+    players = cfg.get("players", []) if isinstance(cfg, dict) else []
+    for i, p in enumerate(players):
+        if i != exclude and isinstance(p, dict) and p.get("steam_id") == steam_id:
+            return i
+    return None
+
+
+def mask_secret(value: str) -> str:
+    """Mask an API key / auth code for terminal display."""
+    if not value:
+        return ""
+    return f"••••{value[-4:]}" if len(value) > 6 else "••••"
 
 
 def new_player(name, steam_id, api_key, auth_code, share_code):
@@ -509,6 +574,18 @@ def http_download(url, dest: Path, settings, on_progress=None, cancel=None):
     return False, last_error, False
 
 
+def _expected_content_length(headers) -> int:
+    # Content-Length describes the encoded body only when no Content-Encoding is applied.
+    enc = (headers.get("Content-Encoding") or "").lower()
+    if enc not in ("", "identity"):
+        return 0
+    try:
+        val = int(headers.get("Content-Length", 0) or 0)
+        return val if val > 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
 def _download_once(url, dest, timeout, on_progress, cancel):
     dl = 0
     if HAS_REQUESTS:
@@ -516,10 +593,7 @@ def _download_once(url, dest, timeout, on_progress, cancel):
                           headers={"User-Agent": USER_AGENT}) as r:
             if r.status_code >= 400:
                 raise HttpError(r.status_code, f"HTTP {r.status_code} {r.reason}")
-            # Content-Length describes the encoded body only when no
-            # Content-Encoding is applied — otherwise don't check it.
-            enc = r.headers.get("Content-Encoding", "").lower()
-            total = int(r.headers.get("Content-Length", 0) or 0) if enc in ("", "identity") else 0
+            total = _expected_content_length(r.headers)
             with open(dest, "wb") as f:
                 for chunk in r.iter_content(CHUNK_SIZE):
                     _check_cancel(cancel)
@@ -533,7 +607,7 @@ def _download_once(url, dest, timeout, on_progress, cancel):
         e.close()
         raise HttpError(e.code, f"HTTP {e.code} {e.reason}") from None
     with r:
-        total = int(r.headers.get("Content-Length", 0) or 0)
+        total = _expected_content_length(r.headers)
         with open(dest, "wb") as f:
             while True:
                 _check_cancel(cancel)
@@ -641,7 +715,8 @@ def find_boiler():
     return Path(e) if e else None
 
 
-def install_boiler(settings, log=print):
+def install_boiler(settings, log=print, target_dir: Path = None):
+    dest_dir = Path(target_dir) if target_dir is not None else BOILER_DIR
     pi = _platform_info()
     if not pi: log("  [✗] Unsupported platform"); return None
     log("  [→] GitHub → latest release…")
@@ -659,34 +734,34 @@ def install_boiler(settings, log=print):
         log("  [✗] Matching asset not found")
         for a in assets: log(f"      • {a['name']}")
         return None
-    BOILER_DIR.mkdir(parents=True, exist_ok=True)
-    arc = BOILER_DIR / asset["name"]
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    arc = dest_dir / asset["name"]
     log(f"  [→] Downloading {asset['name']}…")
     ok, err, _ = http_download(asset["browser_download_url"], arc, settings)
     if not ok: log(f"  [✗] Download failed: {err}"); return None
     try:
         digest = asset.get("digest") or ""
-        if digest.startswith("sha256:"):
-            expected = digest.split(":", 1)[1]
+        if digest.lower().startswith("sha256:"):
+            expected = digest.split(":", 1)[1].strip().lower()
             h = hashlib.sha256()
             with open(arc, "rb") as f:
                 while chunk := f.read(CHUNK_SIZE):
                     h.update(chunk)
-            if h.hexdigest() != expected:
+            if h.hexdigest().lower() != expected:
                 log(f"  [✗] Checksum mismatch — expected {expected[:12]}… got {h.hexdigest()[:12]}…")
                 return None
             log("  [✓] sha256 verified")
         else:
             log("  [!] No digest published — skipping integrity check")
         if arc.suffix == ".zip":
-            with zipfile.ZipFile(arc) as z: _safe_zip_extract(z, BOILER_DIR)
+            with zipfile.ZipFile(arc) as z: _safe_zip_extract(z, dest_dir)
         else:
-            with tarfile.open(arc, "r:gz") as t: _safe_tar_extract(t, BOILER_DIR)
+            with tarfile.open(arc, "r:gz") as t: _safe_tar_extract(t, dest_dir)
     except Exception as e:
         log(f"  [✗] Extraction: {e}"); return None
     finally:
         arc.unlink(missing_ok=True)
-    for c in [BOILER_DIR / pi["bin"]] + list(BOILER_DIR.rglob(pi["bin"])):
+    for c in [dest_dir / pi["bin"]] + list(dest_dir.rglob(pi["bin"])):
         if c.is_file():
             if platform.system() != "Windows": c.chmod(c.stat().st_mode | 0o111)
             log(f"  [✓] Installed: {c}"); return c
@@ -694,9 +769,38 @@ def install_boiler(settings, log=print):
 
 
 def reinstall_boiler(settings, log=print):
-    if BOILER_DIR.exists():
-        shutil.rmtree(BOILER_DIR)
-    return install_boiler(settings, log)
+    """Download and verify into a staging directory before replacing BOILER_DIR,
+       so a network or checksum failure keeps the existing working binary intact."""
+    BOILER_DIR.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".boiler_new_", dir=BOILER_DIR.parent))
+    backup = None
+    try:
+        installed = install_boiler(settings, log, target_dir=staging)
+        if not installed:
+            return None
+        rel = installed.relative_to(staging)
+        existing = find_boiler()
+        if existing and _is_within(BOILER_DIR, existing):
+            kill_boiler(existing)
+        if BOILER_DIR.exists():
+            backup = Path(tempfile.mkdtemp(prefix=".boiler_bak_", dir=BOILER_DIR.parent))
+            backup.rmdir()
+            BOILER_DIR.replace(backup)
+        try:
+            staging.replace(BOILER_DIR)
+        except OSError:
+            if backup is not None and backup.exists():
+                backup.replace(BOILER_DIR)
+            raise
+        if backup is not None:
+            shutil.rmtree(backup, ignore_errors=True)
+        return BOILER_DIR / rel
+    except OSError as e:
+        log(f"  [✗] Replace failed: {e}")
+        return None
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def ensure_boiler(settings, log=print):
@@ -711,8 +815,9 @@ def ensure_boiler(settings, log=print):
 # ════════════════════════════════════════════════════════════════
 
 def _run(cmd, timeout, text=False):
+    # errors="replace": Windows tools print in the OEM code page, not UTF-8 (Python ≥ 3.15 default)
     return subprocess.run(cmd, capture_output=True, timeout=timeout, text=text,
-                          creationflags=_NO_WINDOW)
+                          errors="replace" if text else None, creationflags=_NO_WINDOW)
 
 
 def kill_boiler(boiler: Path):
@@ -741,13 +846,14 @@ def kill_boiler(boiler: Path):
                 pass
             _run(["taskkill", "/F", "/IM", boiler.name, "/T"], 5)
         else:
-            _run(["pkill", "-9", "-f", full_path], 5)
+            _run(["pkill", "-9", "-f", "--", re.escape(full_path)], 5)
     except (OSError, subprocess.SubprocessError):
         pass                                    # best effort only
 
 
-def _boiler_call(boiler, args, settings, log, debug=False, _retry=False):
+def _boiler_call(boiler, args, settings, log, debug=False, _retry=False, cancel=None):
     """Runs boiler-writter. Returns (rc, output_bytes_or_None)."""
+    _check_cancel(cancel)
     kill_boiler(boiler)
     fd, out_str = tempfile.mkstemp(suffix=".bin")
     os.close(fd)
@@ -761,12 +867,15 @@ def _boiler_call(boiler, args, settings, log, debug=False, _retry=False):
             log(f"    [DEBUG] exit={r.returncode}")
             if stderr: log(f"    [DEBUG] stderr: {stderr[:300]}")
         if r.returncode == 4 and "Already connected" in stderr and not _retry:
-            kill_boiler(boiler); time.sleep(6)
-            return _boiler_call(boiler, args, settings, log, debug, _retry=True)
+            kill_boiler(boiler)
+            _sleep(BOILER_RETRY_DELAY, cancel)
+            return _boiler_call(boiler, args, settings, log, debug, _retry=True, cancel=cancel)
         if r.returncode != 0:
             return r.returncode, None
         data = out.read_bytes() if out.exists() else b""
         return 0, data
+    except ScanCancelled:
+        raise
     except subprocess.TimeoutExpired:
         log("    [!] Boiler timeout"); kill_boiler(boiler); return -1, None
     except OSError as e:
@@ -785,9 +894,9 @@ def _url_from_raw(data: bytes) -> Optional[str]:
     return None
 
 
-def boiler_match(boiler, mid, oid, token, settings, log=print, debug=False):
+def boiler_match(boiler, mid, oid, token, settings, log=print, debug=False, cancel=None):
     """Returns (url, rc, info). info = parsed match dict (or None)."""
-    rc, data = _boiler_call(boiler, [mid, oid, token], settings, log, debug)
+    rc, data = _boiler_call(boiler, [mid, oid, token], settings, log, debug, cancel=cancel)
     if rc != 0:
         log(f"    [!] {BOILER_EXIT_CODES.get(rc, f'code {rc}')}")
         return None, rc, None
@@ -805,10 +914,10 @@ def boiler_match(boiler, mid, oid, token, settings, log=print, debug=False):
     return url, (0 if url else -1), info
 
 
-def boiler_recent_matches(boiler, settings, log=print, debug=False):
+def boiler_recent_matches(boiler, settings, log=print, debug=False, cancel=None):
     """Recent matches of the Steam account logged in locally.
        Returns list of match dicts, or None on failure."""
-    rc, data = _boiler_call(boiler, [], settings, log, debug)
+    rc, data = _boiler_call(boiler, [], settings, log, debug, cancel=cancel)
     if rc != 0:
         log(f"  [✗] GC: {BOILER_EXIT_CODES.get(rc, f'code {rc}')}"); return None
     if not data:
@@ -819,9 +928,9 @@ def boiler_recent_matches(boiler, settings, log=print, debug=False):
         log(f"  [✗] Unreadable GC response: {e}"); return None
 
 
-def boiler_test(boiler, settings, log=print, debug=False):
+def boiler_test(boiler, settings, log=print, debug=False, cancel=None):
     log("  [🔧] Testing GC connection…")
-    ms = boiler_recent_matches(boiler, settings, log, debug)
+    ms = boiler_recent_matches(boiler, settings, log, debug, cancel=cancel)
     if ms is None:
         return False
     log(f"  [✓] GC connected — {len(ms)} recent match(es)")
@@ -953,7 +1062,7 @@ def resolve_urls(codes, boiler, known_ids, dl_path, settings, queued=None,
             _sleep(settings["boiler_delay"], cancel)
         called = True
         log(f"{pre} [🔍]  {code}  →  boiler…")
-        url, rc, info = boiler_match(boiler, mid, oid, token, settings, log, debug)
+        url, rc, info = boiler_match(boiler, mid, oid, token, settings, log, debug, cancel=cancel)
         if not url:
             if rc == BOILER_RC_EXPIRED:
                 stats["expired"] += 1; log(f"{pre} [⌛]  Expired")
@@ -978,7 +1087,7 @@ def recent_gc_tasks(boiler, known_ids, dl_path, settings, queued,
        neither on disk nor already queued (e.g. absent from the share code chain)."""
     _check_cancel(cancel)
     log("  [🔍]  Recent matches of the Steam account logged in on this PC…")
-    ms = boiler_recent_matches(boiler, settings, log, debug)
+    ms = boiler_recent_matches(boiler, settings, log, debug, cancel=cancel)
     if ms is None:
         return []
     tasks = []
@@ -1011,7 +1120,7 @@ def download_one(task, dl_path, known_ids, settings, progress_cb=None, cancel=No
     """Returns (ok, reason, permanent). reason == SKIPPED when already on disk."""
     mid, oid, name, url = task["mid"], task["oid"], task["name"], task["url"]
     final = dl_path / f"{name}.dem"
-    if final.exists() or is_present(known_ids, mid, oid) or on_disk(dl_path, mid, oid):
+    if final.exists() or is_present(known_ids, mid, oid):
         register(known_ids, mid, oid)
         return True, SKIPPED, False
 
@@ -1201,11 +1310,12 @@ def run_scan(cfg, dl_path: Path, log=print, progress_cb=None, cancel=None,
         save_config(cfg, config_path)
         cleanup_tmp(dl_path)
 
-    failed = len(all_tasks) - len(downloaded) - len(skipped)
+    failed = len(all_tasks) - len(downloaded) - len(skipped) - len(gone)
+    expired_str = f", {len(gone)} expired/deleted" if gone else ""
     log(f"\n{'═'*56}")
     log(f"  {'Cancelled' if cancelled else 'Done'} — {len(downloaded)} downloaded, "
-        f"{len(skipped)} skipped, {failed if not cancelled else '—'} failed")
+        f"{len(skipped)} skipped{expired_str}, {failed if not cancelled else '—'} failed")
     log(f"  {dl_path}")
     log(f"{'═'*56}")
     return {"downloaded": len(downloaded), "skipped": len(skipped),
-            "failed": failed, "cancelled": cancelled}
+            "gone": len(gone), "failed": failed, "cancelled": cancelled}
